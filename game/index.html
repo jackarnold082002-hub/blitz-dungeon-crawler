@@ -1,0 +1,371 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>EMBERDEEP — a tiny dungeon crawler</title>
+<style>
+  html,body{margin:0;padding:0;background:#0b0906;height:100%;overflow:hidden}
+  canvas{display:block;margin:0 auto;background:#14100b}
+</style>
+</head>
+<body>
+<canvas id="cv" width="1280" height="800"></canvas>
+<script>
+'use strict';
+/* EMBERDEEP — an original top-down dungeon crawler.
+   Delve: explore torch-lit floors, fight what nests there, gather gold and
+   gear, and take the stair down. Every floor is generated from a seed.
+   Controls: WASD / arrow keys move, J or Space swings the sword, Q drinks a
+   potion, click swings toward the pointer. Enter starts / restarts.       */
+
+const cv = document.getElementById('cv');
+cv.tabIndex = 0;   // canvas is focusable, so keyboard play never loses the game to a stray click
+const ctx = cv.getContext('2d');
+const W = cv.width, H = cv.height;
+const TILE = 40, VW = 24, VH = 15;              // viewport in tiles (960x600 play area)
+const MAPW = 72, MAPH = 54;
+
+/* ---------- seeded RNG ---------- */
+function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;}}
+const params = new URLSearchParams(location.search);
+let seed = parseInt(params.get('seed')||'1',10) || 1;
+const shot = params.get('shot') || '';
+
+/* ---------- dungeon generation ---------- */
+function genFloor(depth, rng){
+  const grid = new Uint8Array(MAPW*MAPH).fill(1);      // 1 = wall, 0 = floor
+  const rooms = [];
+  let tries = 0;
+  while (rooms.length < 14 && tries < 400){
+    tries++;
+    const w = 5 + (rng()*7|0), h = 4 + (rng()*5|0);
+    const x = 1 + (rng()*(MAPW-w-2)|0), y = 1 + (rng()*(MAPH-h-2)|0);
+    const r = {x,y,w,h,cx:x+(w>>1),cy:y+(h>>1)};
+    if (rooms.some(o => x < o.x+o.w+1 && x+w+1 > o.x && y < o.y+o.h+1 && y+h+1 > o.y)) continue;
+    rooms.push(r);
+    for (let j=y;j<y+h;j++) for (let i=x;i<x+w;i++) grid[j*MAPW+i]=0;
+  }
+  // corridors between consecutive room centres (with a loop or two)
+  const carveH=(x1,x2,y)=>{for(let i=Math.min(x1,x2);i<=Math.max(x1,x2);i++)grid[y*MAPW+i]=0;};
+  const carveV=(y1,y2,x)=>{for(let j=Math.min(y1,y2);j<=Math.max(y1,y2);j++)grid[j*MAPW+x]=0;};
+  for (let k=1;k<rooms.length;k++){
+    const a=rooms[k-1], b=rooms[k];
+    if (rng()<0.5){ carveH(a.cx,b.cx,a.cy); carveV(a.cy,b.cy,b.cx); }
+    else { carveV(a.cy,b.cy,a.cx); carveH(a.cx,b.cx,b.cy); }
+  }
+  if (rooms.length>4){ const a=rooms[0], b=rooms[rooms.length-1]; carveH(a.cx,b.cx,a.cy); carveV(a.cy,b.cy,b.cx); }
+  return {grid, rooms};
+}
+
+/* ---------- entities ---------- */
+const MON = [
+  {kind:'rat',    hp:2, dmg:1, spd:0.85, col:'#9a8f7a', exp:1},
+  {kind:'slime',  hp:3, dmg:1, spd:0.55, col:'#6fc24e', exp:1},
+  {kind:'bat',    hp:2, dmg:1, spd:1.35, col:'#8d7fc9', exp:2},
+  {kind:'skeleton',hp:4, dmg:2, spd:0.75, col:'#e8e3d3', exp:3},
+  {kind:'brute',  hp:8, dmg:3, spd:0.5,  col:'#c2543a', exp:5},
+];
+let G = null;
+function newGame(){
+  G = { depth:1, state:'play', t:0,
+        p:{x:0,y:0,hp:10,maxhp:10,gold:0,potions:1,sword:1,face:1,swing:0,invuln:0},
+        mons:[], loot:[], parts:[], msg:'', msgT:0, kills:0 };
+  loadFloor(1, mulberry32(seed*7919+1));
+}
+function loadFloor(depth, rng){
+  const {grid, rooms} = genFloor(depth, rng);
+  G.grid = grid; G.rooms = rooms; G.depth = depth;
+  G.explored = new Uint8Array(MAPW*MAPH);
+  const start = rooms[0];
+  G.p.x = start.cx*TILE; G.p.y = start.cy*TILE;
+  const last = rooms[rooms.length-1];
+  G.stair = {x:last.cx, y:last.cy};
+  G.mons = []; G.loot = [];
+  for (let k=1;k<rooms.length;k++){
+    const r = rooms[k];
+    const nMon = 1 + (rng()*2|0) + (depth>2 && rng()<0.5 ? 1:0);
+    for (let i=0;i<nMon;i++){
+      const pick = MON[Math.min(MON.length-1, (rng()*Math.min(MON.length, 2+depth)|0))];
+      G.mons.push({x:(r.x+1+rng()*(r.w-2))*TILE, y:(r.y+1+rng()*(r.h-2))*TILE,
+                   hp:pick.hp+((depth-1)>>1), maxhp:pick.hp+((depth-1)>>1),
+                   dmg:pick.dmg, spd:pick.spd, col:pick.col, kind:pick.kind,
+                   exp:pick.exp, wt:rng()*6.28, hurt:0});
+    }
+    const nLoot = rng()<0.8 ? 1+(rng()*2|0) : 0;
+    for (let i=0;i<nLoot;i++){
+      const roll = rng();
+      const kind = roll<0.5 ? 'gold' : roll<0.72 ? 'potion' : roll<0.9 ? 'chest' : 'sword';
+      G.loot.push({x:(r.x+1+rng()*(r.w-2))*TILE+8, y:(r.y+1+rng()*(r.h-2))*TILE+8, kind,
+                   amt: kind==='gold' ? 3+(rng()*12|0) : 0, taken:false});
+    }
+  }
+  G.msg = 'Depth ' + depth + ' — find the stair down.'; G.msgT = 240;
+}
+function solid(tx,ty){ return tx<0||ty<0||tx>=MAPW||ty>=MAPH||G.grid[ty*MAPW+tx]===1; }
+function hitWall(x,y,r){
+  return solid((x-r)/TILE|0,(y-r)/TILE|0)||solid((x+r)/TILE|0,(y-r)/TILE|0)||
+         solid((x-r)/TILE|0,(y+r)/TILE|0)||solid((x+r)/TILE|0,(y+r)/TILE|0);
+}
+function move(e,dx,dy){
+  if (!hitWall(e.x+dx, e.y, 13)) e.x += dx;
+  if (!hitWall(e.x, e.y+dy, 13)) e.y += dy;
+}
+
+/* ---------- input ---------- */
+const keys = {};
+addEventListener('keydown', e=>{ keys[e.key.toLowerCase()] = true;
+  if ([' ','arrowup','arrowdown','arrowleft','arrowright'].includes(e.key.toLowerCase())) e.preventDefault();
+  if (e.key === 'Enter'){ if (G.state!=='play') newGame(); }
+});
+addEventListener('keyup', e=>{ keys[e.key.toLowerCase()] = false; });
+let mouseSwing = null;
+cv.addEventListener('mousedown', e=>{ const r = cv.getBoundingClientRect();
+  mouseSwing = {x:(e.clientX-r.left)*W/r.width, y:(e.clientY-r.top)*H/r.height}; });
+
+/* ---------- update ---------- */
+function update(){
+  const p = G.p; G.t++;
+  if (G.msgT>0) G.msgT--;
+  if (p.invuln>0) p.invuln--;
+  if (p.swing>0) p.swing--;
+  let dx=0, dy=0;
+  if (keys['a']||keys['arrowleft']) dx-=1;
+  if (keys['d']||keys['arrowright']) dx+=1;
+  if (keys['w']||keys['arrowup']) dy-=1;
+  if (keys['s']||keys['arrowdown']) dy+=1;
+  if (dx&&dy){ dx*=0.7071; dy*=0.7071; }
+  if (dx) p.face = dx>0?1:-1;
+  move(p, dx*2.6, dy*2.6);
+  const wantSwing = keys['j']||keys[' ']||mouseSwing;
+  if (wantSwing && p.swing===0){
+    p.swing = 14;
+    const sx = p.x + p.face*26, sy = p.y;
+    for (const m of G.mons){
+      if (Math.abs(m.x-sx)<34 && Math.abs(m.y-sy)<30 && m.hp>0){
+        m.hp -= p.sword; m.hurt = 8;
+        m.x += p.face*10;
+        if (m.hp<=0){ G.kills++; p.gold += m.exp;
+          for (let i=0;i<8;i++) G.parts.push({x:m.x,y:m.y,vx:(Math.random()-0.5)*3,vy:(Math.random()-0.5)*3,l:20,col:m.col});
+          if (Math.random()<0.3) G.loot.push({x:m.x-8,y:m.y-8,kind:'gold',amt:2+(Math.random()*6|0),taken:false});
+        }
+      }
+    }
+    mouseSwing = null;
+  }
+  if ((keys['q']) && p.potions>0 && p.hp<p.maxhp){ p.potions--; p.hp=Math.min(p.maxhp,p.hp+4); keys['q']=false; G.msg='The potion warms you. +4 health.'; G.msgT=150; }
+  // monsters
+  for (const m of G.mons){
+    if (m.hp<=0) continue;
+    if (m.hurt>0) m.hurt--;
+    const ddx = p.x-m.x, ddy = p.y-m.y, dist = Math.hypot(ddx,ddy);
+    if (dist < 300){
+      const sp = m.spd * (dist>26 ? 1 : 0);
+      if (sp) move(m, ddx/dist*sp, ddy/dist*sp);
+      if (dist < 30 && p.invuln===0){
+        p.hp -= m.dmg; p.invuln = 45;
+        if (p.hp<=0){ p.hp=0; G.state='dead'; }
+      }
+    } else {
+      m.wt += 0.02; move(m, Math.cos(m.wt)*0.3, Math.sin(m.wt)*0.3);
+    }
+  }
+  G.mons = G.mons.filter(m=>m.hp>0 || m.hurt>-30);
+  // loot pickup
+  for (const l of G.loot){
+    if (l.taken) continue;
+    if (Math.abs(l.x+8-p.x)<26 && Math.abs(l.y+8-p.y)<26){
+      l.taken = true;
+      if (l.kind==='gold'){ p.gold += l.amt; G.msg='Picked up '+l.amt+' gold.'; }
+      if (l.kind==='potion'){ p.potions++; G.msg='A crimson potion joins your pack.'; }
+      if (l.kind==='chest'){ const g=10+(Math.random()*20|0); p.gold+=g; G.msg='The chest holds '+g+' gold!'; }
+      if (l.kind==='sword'){ p.sword++; G.msg='A keener blade! Sword level '+p.sword+'.'; }
+      G.msgT = 150;
+    }
+  }
+  // explored + stair
+  const ptx = p.x/TILE|0, pty = p.y/TILE|0;
+  for (let j=Math.max(0,pty-6);j<=Math.min(MAPH-1,pty+6);j++)
+    for (let i=Math.max(0,ptx-6);i<=Math.min(MAPW-1,ptx+6);i++) G.explored[j*MAPW+i]=1;
+  if (ptx===G.stair.x && pty===G.stair.y){
+    seed = seed*31+17;
+    loadFloor(G.depth+1, mulberry32(seed*7919+G.depth));
+    if (G.depth%3===0){ G.p.maxhp+=2; G.p.hp+=2; }
+  }
+  for (const q of G.parts){ q.x+=q.vx; q.y+=q.vy; q.l--; }
+  G.parts = G.parts.filter(q=>q.l>0);
+}
+
+/* ---------- drawing ---------- */
+function draw(){
+  ctx.fillStyle = '#14100b'; ctx.fillRect(0,0,W,H);
+  const p = G.p;
+  const camX = Math.max(0, Math.min(MAPW*TILE-960, p.x-480));
+  const camY = Math.max(0, Math.min(MAPH*TILE-600, p.y-300));
+  const ox = 20 - camX, oy = 90 - camY;
+  // floor & walls
+  for (let ty=0; ty<MAPH; ty++) for (let tx=0; tx<MAPW; tx++){
+    const sx = ox+tx*TILE, sy = oy+ty*TILE;
+    if (sx<-TILE||sy<-TILE||sx>980||sy>700) continue;
+    if (G.grid[ty*MAPW+tx]===1){
+      ctx.fillStyle = '#2c2118'; ctx.fillRect(sx,sy,TILE,TILE);
+      ctx.fillStyle = '#3d2d1f'; ctx.fillRect(sx,sy,TILE,7);
+      ctx.fillStyle = '#241a11'; ctx.fillRect(sx+3,sy+20,TILE-6,3);
+    } else {
+      const v = ((tx*7+ty*13)%5);
+      ctx.fillStyle = ['#1d1712','#1f1813','#1c1611','#1e1812','#201a14'][v];
+      ctx.fillRect(sx,sy,TILE,TILE);
+      ctx.strokeStyle = 'rgba(0,0,0,0.25)'; ctx.strokeRect(sx+0.5,sy+0.5,TILE,TILE);
+    }
+  }
+  // stair
+  const stx = ox+G.stair.x*TILE, sty = oy+G.stair.y*TILE;
+  ctx.fillStyle = '#0a0806'; ctx.fillRect(stx+4,sty+4,32,32);
+  ctx.fillStyle = '#57462c';
+  for (let i=0;i<4;i++) ctx.fillRect(stx+6+i*3, sty+8+i*7, 28-i*6, 4);
+  ctx.fillStyle = '#d9b45c'; ctx.font = 'bold 15px monospace'; ctx.fillText('▼', stx+13, sty+26);
+  // loot
+  for (const l of G.loot){
+    if (l.taken) continue;
+    const sx = ox+l.x, sy = oy+l.y;
+    if (l.kind==='gold'){ ctx.fillStyle='#e9c33c'; ctx.beginPath(); ctx.arc(sx+8,sy+8,6+Math.sin(G.t*0.15+l.x)*1.2,0,7); ctx.fill();
+      ctx.fillStyle='#fff3b0'; ctx.fillRect(sx+6,sy+4,3,3); }
+    if (l.kind==='potion'){ ctx.fillStyle='#b03050'; ctx.fillRect(sx+4,sy+6,9,11); ctx.fillStyle='#d9d9d9'; ctx.fillRect(sx+6,sy+2,5,4); }
+    if (l.kind==='chest'){ ctx.fillStyle='#7a4d21'; ctx.fillRect(sx-2,sy+2,20,13); ctx.fillStyle='#a8763a'; ctx.fillRect(sx-2,sy+2,20,5); ctx.fillStyle='#e9c33c'; ctx.fillRect(sx+6,sy+6,4,5); }
+    if (l.kind==='sword'){ ctx.strokeStyle='#cfd8e3'; ctx.lineWidth=3; ctx.beginPath(); ctx.moveTo(sx+2,sy+16); ctx.lineTo(sx+15,sy+3); ctx.stroke();
+      ctx.strokeStyle='#8a5a2b'; ctx.lineWidth=3; ctx.beginPath(); ctx.moveTo(sx+2,sy+16); ctx.lineTo(sx-1,sy+19); ctx.stroke(); }
+  }
+  // monsters
+  for (const m of G.mons){
+    if (m.hp<=0) continue;
+    const sx = ox+m.x, sy = oy+m.y;
+    ctx.fillStyle = m.hurt>0 ? '#ffffff' : m.col;
+    if (m.kind==='slime'){ ctx.beginPath(); ctx.arc(sx,sy+4,13+Math.sin(G.t*0.2+m.x)*1.5,0,7); ctx.fill(); }
+    else if (m.kind==='bat'){ ctx.beginPath(); ctx.ellipse(sx,sy,10,7,0,0,7); ctx.fill();
+      ctx.beginPath(); ctx.moveTo(sx-10,sy); ctx.lineTo(sx-20,sy-7+Math.sin(G.t*0.4)*3); ctx.lineTo(sx-12,sy+4); ctx.fill();
+      ctx.beginPath(); ctx.moveTo(sx+10,sy); ctx.lineTo(sx+20,sy-7+Math.cos(G.t*0.4)*3); ctx.lineTo(sx+12,sy+4); ctx.fill(); }
+    else { ctx.fillRect(sx-11,sy-12,22,24);
+      ctx.fillStyle = m.kind==='skeleton' ? '#2b2b2b' : '#1d1410';
+      ctx.fillRect(sx-6,sy-6,4,4); ctx.fillRect(sx+3,sy-6,4,4); }
+    if (m.hp<m.maxhp){ ctx.fillStyle='#40150f'; ctx.fillRect(sx-12,sy-20,24,4);
+      ctx.fillStyle='#d84f35'; ctx.fillRect(sx-12,sy-20,24*m.hp/m.maxhp,4); }
+  }
+  // particles
+  for (const q of G.parts){ ctx.fillStyle=q.col; ctx.fillRect(ox+q.x, oy+q.y, 4, 4); }
+  // hero
+  const hx = ox+p.x, hy = oy+p.y;
+  if (!(p.invuln>0 && (G.t>>2)%2)){
+    ctx.fillStyle = '#31456e'; ctx.fillRect(hx-10,hy-4,20,16);          // cloak
+    ctx.fillStyle = '#e8b98a'; ctx.beginPath(); ctx.arc(hx,hy-10,8,0,7); ctx.fill();  // head
+    ctx.fillStyle = '#59391d'; ctx.fillRect(hx-8,hy-19,16,5);            // hood brim
+    ctx.strokeStyle = '#d7dee8'; ctx.lineWidth = 3;                      // sword
+    const sa = p.swing>0 ? -0.5 + (14-p.swing)*0.16 : 0.7;
+    ctx.beginPath(); ctx.moveTo(hx+p.face*8, hy+2);
+    ctx.lineTo(hx+p.face*(8+Math.cos(sa)*24), hy+2+Math.sin(sa)*24); ctx.stroke();
+    ctx.fillStyle = '#c9a227'; ctx.fillRect(hx-11,hy+12,22,3);           // belt
+  }
+  // torch-light vignette
+  const grad = ctx.createRadialGradient(hx,hy,90, hx,hy,330);
+  grad.addColorStop(0,'rgba(0,0,0,0)'); grad.addColorStop(1,'rgba(4,2,0,0.88)');
+  ctx.fillStyle = grad; ctx.fillRect(20,90,960,600);
+  ctx.fillStyle = 'rgba(255,166,48,0.05)'; ctx.fillRect(20,90,960,600);
+  drawHUD();
+}
+function drawHUD(){
+  const p = G.p;
+  ctx.fillStyle = '#0b0906'; ctx.fillRect(0,0,W,78);
+  ctx.fillStyle = '#e9c33c'; ctx.font = 'bold 30px monospace';
+  ctx.fillText('EMBERDEEP', 22, 40);
+  ctx.font = '18px monospace'; ctx.fillStyle = '#cbb98f';
+  ctx.fillText('Depth '+G.depth, 24, 66);
+  // hearts
+  for (let i=0;i<p.maxhp;i++){
+    ctx.fillStyle = i<p.hp ? '#d8402e' : '#3a2320';
+    const x = 270+i*24, y = 22;
+    ctx.beginPath(); ctx.moveTo(x,y+16);
+    ctx.bezierCurveTo(x-11,y+2,x-4,y-8,x,y+1); ctx.bezierCurveTo(x+4,y-8,x+11,y+2,x,y+16); ctx.fill();
+  }
+  ctx.font = 'bold 20px monospace'; ctx.fillStyle = '#e9c33c';
+  ctx.fillText('◉ '+p.gold+' gold', 640, 38);
+  ctx.fillStyle = '#e0658a'; ctx.fillText('⚗ '+p.potions+' potions (Q)', 640, 66);
+  ctx.fillStyle = '#cfd8e3'; ctx.fillText('⚔ sword lv '+p.sword, 880, 38);
+  ctx.fillStyle = '#9db38a'; ctx.fillText('☠ '+G.kills+' slain', 880, 66);
+  if (G.msgT>0){ ctx.font='19px monospace'; ctx.fillStyle='#efe3bb';
+    ctx.fillText(G.msg, 22, 726); }
+  ctx.font = '15px monospace'; ctx.fillStyle = '#77694f';
+  ctx.fillText('WASD move · J/Space swing · Q potion · reach the ▼ stair', 22, 758);
+  drawMinimap();
+}
+function drawMinimap(){
+  const mw = 216, mh = 162, mx = W-mw-18, my = 92, s = mw/MAPW;
+  ctx.fillStyle = 'rgba(8,6,4,0.82)'; ctx.fillRect(mx-4,my-4,mw+8,mh+8);
+  for (let ty=0; ty<MAPH; ty++) for (let tx=0; tx<MAPW; tx++){
+    if (!G.explored[ty*MAPW+tx]) continue;
+    ctx.fillStyle = G.grid[ty*MAPW+tx]===1 ? '#4a3823' : '#8a744e';
+    ctx.fillRect(mx+tx*s, my+ty*s, s+0.5, s+0.5);
+  }
+  ctx.fillStyle = '#d9b45c'; ctx.fillRect(mx+G.stair.x*s-2, my+G.stair.y*s-2, 5, 5);
+  ctx.fillStyle = '#7fd4ff'; ctx.fillRect(mx+(G.p.x/TILE)*s-2, my+(G.p.y/TILE)*s-2, 5, 5);
+  ctx.font = '13px monospace'; ctx.fillStyle = '#cbb98f'; ctx.fillText('the delve so far', mx, my+mh+18);
+}
+function drawTitle(){
+  ctx.fillStyle = '#0b0906'; ctx.fillRect(0,0,W,H);
+  ctx.fillStyle = '#1d1712'; ctx.fillRect(190,120,900,470);
+  ctx.strokeStyle = '#57462c'; ctx.lineWidth = 3; ctx.strokeRect(190,120,900,470);
+  ctx.fillStyle = '#e9c33c'; ctx.font = 'bold 84px monospace'; ctx.textAlign = 'center';
+  ctx.fillText('EMBERDEEP', W/2, 250);
+  ctx.font = '22px monospace'; ctx.fillStyle = '#cbb98f';
+  ctx.fillText('a tiny dungeon crawler', W/2, 292);
+  ctx.font = '19px monospace'; ctx.fillStyle = '#efe3bb';
+  ctx.fillText('The stair spirals down past torchlight and old bones.', W/2, 360);
+  ctx.fillText('Take gold, take steel, and do not let the dark take you.', W/2, 392);
+  ctx.fillStyle = '#e0658a'; ctx.font = 'bold 24px monospace';
+  ctx.fillText('— press ENTER to delve —', W/2, 470);
+  ctx.font = '16px monospace'; ctx.fillStyle = '#77694f';
+  ctx.fillText('WASD / arrows move · J or Space swings · Q drinks a potion', W/2, 540);
+  ctx.textAlign = 'left';
+}
+function drawDead(){
+  draw();
+  ctx.fillStyle = 'rgba(5,2,0,0.78)'; ctx.fillRect(0,0,W,H);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#d8402e'; ctx.font = 'bold 76px monospace';
+  ctx.fillText('THE DEEP KEEPS YOU', W/2, 330);
+  ctx.font = '22px monospace'; ctx.fillStyle = '#efe3bb';
+  ctx.fillText('You fell on depth '+G.depth+' with '+G.p.gold+' gold and '+G.kills+' monsters slain.', W/2, 392);
+  ctx.fillStyle = '#e9c33c'; ctx.font = 'bold 24px monospace';
+  ctx.fillText('— press ENTER to delve again —', W/2, 460);
+  ctx.textAlign = 'left';
+}
+
+/* ---------- shot modes (deterministic scenes for screenshots) ---------- */
+newGame();
+if (shot === 'play'){
+  // stage a lively scene: hero in the second room, monsters close, loot near
+  const r = G.rooms[1] || G.rooms[0];
+  G.p.x = r.cx*TILE; G.p.y = r.cy*TILE; G.p.gold = 47; G.p.potions = 2; G.kills = 3;
+  G.mons = G.mons.slice(0,3);
+  G.mons.forEach((m,i)=>{ m.x = G.p.x + (i-1)*70; m.y = G.p.y + (i%2? 46:-40); m.hp = Math.max(1,m.maxhp-1); });
+  G.loot.push({x:G.p.x-52,y:G.p.y+22,kind:'chest',amt:0,taken:false});
+  G.loot.push({x:G.p.x+58,y:G.p.y-30,kind:'gold',amt:9,taken:false});
+  G.loot.push({x:G.p.x+30,y:G.p.y+52,kind:'potion',amt:0,taken:false});
+  G.p.swing = 7;
+  for (let j=0;j<MAPH;j++) for (let i=0;i<MAPW;i++)
+    if (Math.abs(i-r.cx)<16 && Math.abs(j-r.cy)<12) G.explored[j*MAPW+i]=1;
+  G.msg = 'A skeleton crumbles — 3 gold!'; G.msgT = 9999;
+  G.state = 'play';
+} else if (shot === 'end'){
+  G.state = 'dead'; G.p.hp = 0; G.p.gold = 132; G.kills = 17; G.depth = 4;
+} else if (shot === 'start'){
+  G.state = 'title';
+}
+
+function frame(){
+  if (G.state === 'title') drawTitle();
+  else if (G.state === 'dead') drawDead();
+  else { update(); draw(); }
+  requestAnimationFrame(frame);
+}
+frame();
+</script>
+</body>
+</html>
